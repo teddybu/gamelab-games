@@ -1,0 +1,28 @@
+name: Create vote issue
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create vote issue if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          existing=$(gh issue list --state all --label voting --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            echo "Vote issue already exists: #$existing"
+            exit 0
+          fi
+          gh label create voting --description "Stimmzettel" --color 5319e7 || true
+          gh issue create --label voting \
+            --title "GameLab Abstimmung" \
+            --body "Stimmzettel für die Spiele-Abstimmung. Bitte hier nicht manuell kommentieren – die Stimmen werden über die Seite abgegeben (Kommentare im Format \`vote:owner/repo\`)."

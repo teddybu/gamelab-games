@@ -7,6 +7,15 @@
   <meta name="description" content="Entdecke Browserspiele aus dem GameLab.">
   <title>GameLab Spielewelt</title>
   <link rel="stylesheet" href="style.css">
+  <style>
+    .auth-bar { margin: 0 0 20px; color: #cfd3f5; font-size: .95rem; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .auth-bar a { color: #9fb0ff; }
+    .auth-bar input, .auth-bar button, .vote-btn { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid #4a5090; background: #1b1f45; color: #fff; }
+    .auth-bar button, .vote-btn { cursor: pointer; }
+    .game-wrap { display: flex; flex-direction: column; gap: 8px; }
+    .vote-btn { width: 100%; }
+    .vote-btn:disabled { opacity: .5; cursor: not-allowed; }
+  </style>
 </head>
 <body>
   <div class="page">
@@ -50,6 +59,7 @@
           </div>
           <p>Zum Spielen, Teilen und Genießen.</p>
         </div>
+        <div id="auth-bar" class="auth-bar"></div>
         <!-- Fallback-Karten; werden per Script durch dynamisch erzeugte Karten ersetzt. -->
         <div class="game-grid" id="game-grid">
           <a class="game-card card-green" href="https://muki5656.github.io/meinertesspiel/">
@@ -111,20 +121,111 @@
       } catch (e) {}
       // Fallback: automatisch erzeugter Screenshot der Seite
       const screenshot = `https://s.wordpress.com/mshots/v1/${encodeURIComponent(pagesUrl)}?w=800&h=420`;
-      return { author, title, pagesUrl, image, screenshot };
+      return { author, title, pagesUrl, image, screenshot, key: `${owner}/${repo}`.toLowerCase() };
+    }
+
+    // ---------- Abstimmung ----------
+    // Stimmen = Kommentare "vote:owner/repo" in einem Issue dieses Repos.
+    // Der Kommentar-Autor ist der (nicht fälschbare) GitHub-Account des Wählers.
+    const VOTE_REPO = "teddybu/gamelab-games";
+    const VOTE_ISSUE = 1; // Nummer des Issues, das als Stimmzettel dient
+    const MAX_VOTES = 2;
+    const API = `https://api.github.com/repos/${VOTE_REPO}/issues/${VOTE_ISSUE}/comments`;
+    let token = localStorage.getItem("gh_token") || "";
+    let me = null;          // GitHub-Login des Nutzers
+    let GAMES = [];
+    let votes = [];         // gültige Stimmen: {user, game, id}
+
+    const headers = () => ({ Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) });
+
+    async function fetchVotes() {
+      const all = [];
+      for (let page = 1; page < 20; page++) {
+        const r = await fetch(`${API}?per_page=100&page=${page}`, { headers: headers() });
+        if (!r.ok) throw new Error("Stimmen nicht ladbar");
+        const part = await r.json();
+        all.push(...part);
+        if (part.length < 100) break;
+      }
+      const used = {}, valid = [];
+      for (const c of all) {
+        const m = /^vote:(\S+)$/i.exec((c.body || "").trim());
+        if (!m) continue;
+        const user = c.user.login.toLowerCase(), game = m[1].toLowerCase();
+        const g = GAMES.find(x => x.key === game);
+        if (!g || g.key.split("/")[0] === user) continue;   // unbekannt / eigenes Spiel
+        used[user] = used[user] || new Set();
+        if (used[user].has(game) || used[user].size >= MAX_VOTES) continue; // doppelt / zu viele
+        used[user].add(game);
+        valid.push({ user, game, id: c.id });
+      }
+      votes = valid;
+    }
+
+    async function login(t) {
+      const r = await fetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${t}` } });
+      if (!r.ok) throw new Error("Token ungültig");
+      token = t; me = (await r.json()).login;
+      localStorage.setItem("gh_token", t);
+    }
+    function logout() { token = ""; me = null; localStorage.removeItem("gh_token"); refresh(); }
+
+    async function toggleVote(key) {
+      if (!me) return;
+      const mine = votes.filter(v => v.user === me.toLowerCase());
+      const existing = mine.find(v => v.game === key);
+      const url = existing ? `https://api.github.com/repos/${VOTE_REPO}/issues/comments/${existing.id}` : API;
+      if (!existing) {
+        if (key.split("/")[0] === me.toLowerCase()) return alert("Für das eigene Spiel darfst du nicht abstimmen.");
+        if (mine.length >= MAX_VOTES) return alert(`Du hast bereits ${MAX_VOTES} Stimmen vergeben. Nimm erst eine zurück.`);
+      }
+      const r = await fetch(url, existing
+        ? { method: "DELETE", headers: headers() }
+        : { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ body: `vote:${key}` }) });
+      if (!r.ok) alert("Aktion fehlgeschlagen. Hat das Token die Berechtigung „public_repo“?");
+      await refresh();
+    }
+
+    function renderVotes() {
+      const bar = document.getElementById("auth-bar");
+      const mineCount = me ? votes.filter(v => v.user === me.toLowerCase()).length : 0;
+      bar.innerHTML = me
+        ? `Angemeldet als <b>${esc(me)}</b> · Stimmen: ${mineCount}/${MAX_VOTES} <button id="logout">Abmelden</button>`
+        : `Zum Abstimmen mit GitHub anmelden: <input id="tok" type="password" placeholder="Personal Access Token (public_repo)" size="30"> <button id="login">Anmelden</button>
+           <a href="https://github.com/settings/tokens/new?scopes=public_repo&description=GameLab%20Voting" target="_blank" rel="noopener">Token erstellen</a>`;
+      const lb = document.getElementById("login");
+      if (lb) lb.onclick = async () => {
+        try { await login(document.getElementById("tok").value.trim()); await refresh(); }
+        catch (e) { alert(e.message); }
+      };
+      const ob = document.getElementById("logout"); if (ob) ob.onclick = logout;
+      document.querySelectorAll(".vote-btn").forEach(btn => {
+        const key = btn.dataset.key, count = votes.filter(v => v.game === key).length;
+        const mine = me && votes.some(v => v.user === me.toLowerCase() && v.game === key);
+        const own = me && key.split("/")[0] === me.toLowerCase();
+        btn.textContent = `${mine ? "★ Gewählt" : "☆ Abstimmen"} · ${count}`;
+        btn.disabled = !me || own || (!mine && mineCount >= MAX_VOTES);
+        btn.title = !me ? "Bitte zuerst anmelden" : own ? "Eigenes Spiel" : "";
+        btn.onclick = () => toggleVote(key);
+      });
+    }
+    async function refresh() {
+      try { await fetchVotes(); } catch (e) {}
+      renderVotes();
     }
 
     (async () => {
       const games = (await Promise.all(REPOS.map(loadGame))).filter(Boolean);
       if (!games.length) return;
+      GAMES = games;
       document.getElementById("game-grid").innerHTML = games.map((g, i) => {
         const [cls, sym, det] = STYLES[i % STYLES.length];
         const n = String(i + 1).padStart(2, "0");
-        return `<a class="game-card ${cls}" href="${esc(g.pagesUrl)}">
+        return `<div class="game-wrap"><a class="game-card ${cls}" href="${esc(g.pagesUrl)}">
           <div class="card-art"><span class="card-number">${n} / SPIEL</span><span class="art-symbol" aria-hidden="true">${sym}</span><span class="art-detail" aria-hidden="true">${det}</span>
             <img class="card-shot" loading="lazy" alt="Vorschau von ${esc(g.title)}" src="${esc(g.image || g.screenshot)}" data-fallback="${esc(g.screenshot)}"></div>
           <div class="card-info"><div><p>VON ${esc(g.author.toUpperCase())}</p><h3>${esc(g.title)}</h3></div><span class="arrow" aria-hidden="true">↗</span></div>
-        </a>`;
+        </a><button class="vote-btn" data-key="${esc(g.key)}">☆ Abstimmen</button></div>`;
       }).join("");
       // Bild nicht ladbar: erst Screenshot, sonst Symbol-Optik behalten
       document.querySelectorAll(".card-shot").forEach(img => {
@@ -133,6 +234,8 @@
           else img.remove();
         });
       });
+      if (token) { try { await login(token); } catch (e) { logout(); } }
+      refresh();
     })();
   </script>
 </body>
