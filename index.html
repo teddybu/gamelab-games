@@ -85,6 +85,9 @@
     </main>
     <footer><span>GAME<span>LAB</span> SPIELEWELT</span><span>Für neugierige Spielerinnen und Spieler. ✳</span></footer>
   </div>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
   <script>
     // Hier nur noch die öffentlichen GitHub-Repos eintragen.
     const REPOS = [
@@ -125,93 +128,94 @@
     }
 
     // ---------- Abstimmung ----------
-    // Stimmen = Kommentare "vote:owner/repo" in einem Issue dieses Repos.
-    // Der Kommentar-Autor ist der (nicht fälschbare) GitHub-Account des Wählers.
-    const VOTE_REPO = "teddybu/gamelab-games";
-    const VOTE_ISSUE = 1; // Nummer des Issues, das als Stimmzettel dient
+    // Login: Firebase Auth (GitHub-Provider). Stimmen: Firestore, Dokument votes/{uid} = {user, games[]}.
+    // Firebase-Konfiguration siehe README / Anleitung (Werte aus der Firebase-Konsole eintragen).
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyCTLKMWCBVPIYtPFnpghcqGLnr1t95mR5c",
+      authDomain: "authentication-14bdd.firebaseapp.com",
+      projectId: "authentication-14bdd",
+      appId: "1:163131343321:web:d7ff50a2a5cb73eb7e59c8"
+    };
     const MAX_VOTES = 2;
-    const API = `https://api.github.com/repos/${VOTE_REPO}/issues/${VOTE_ISSUE}/comments`;
-    let token = localStorage.getItem("gh_token") || "";
-    let me = null;          // GitHub-Login des Nutzers
+    const configured = !FIREBASE_CONFIG.apiKey.startsWith("DEIN");
+    let auth, db, fbUser = null;
+    let me = null;          // GitHub-Login (klein geschrieben)
     let GAMES = [];
-    let votes = [];         // gültige Stimmen: {user, game, id}
+    let ballots = [];       // rohe Dokumente {uid, user, games}
+    let votes = [];         // gültige Stimmen: {user, game}
 
-    const headers = () => ({ Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) });
-
-    async function fetchVotes() {
-      const all = [];
-      for (let page = 1; page < 20; page++) {
-        const r = await fetch(`${API}?per_page=100&page=${page}`, { headers: headers() });
-        if (!r.ok) throw new Error("Stimmen nicht ladbar");
-        const part = await r.json();
-        all.push(...part);
-        if (part.length < 100) break;
-      }
-      const used = {}, valid = [];
-      for (const c of all) {
-        const m = /^vote:(\S+)$/i.exec((c.body || "").trim());
-        if (!m) continue;
-        const user = c.user.login.toLowerCase(), game = m[1].toLowerCase();
-        const g = GAMES.find(x => x.key === game);
-        if (!g || g.key.split("/")[0] === user) continue;   // unbekannt / eigenes Spiel
-        used[user] = used[user] || new Set();
-        if (used[user].has(game) || used[user].size >= MAX_VOTES) continue; // doppelt / zu viele
-        used[user].add(game);
-        valid.push({ user, game, id: c.id });
+    function computeVotes() {
+      const valid = [];
+      for (const b of ballots) {
+        const user = String(b.user || "").toLowerCase(), seen = new Set();
+        for (const game of (b.games || [])) {
+          const g = GAMES.find(x => x.key === game);
+          if (!g || g.key.split("/")[0] === user || seen.has(game) || seen.size >= MAX_VOTES) continue;
+          seen.add(game); valid.push({ user, game });
+        }
       }
       votes = valid;
     }
 
-    async function login(t) {
-      const r = await fetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${t}` } });
-      if (!r.ok) throw new Error("Token ungültig");
-      token = t; me = (await r.json()).login;
-      localStorage.setItem("gh_token", t);
+    async function login() {
+      if (!configured) return alert("Firebase ist noch nicht konfiguriert (FIREBASE_CONFIG in index.html).");
+      try { await auth.signInWithPopup(new firebase.auth.GithubAuthProvider()); }
+      catch (e) { alert("Anmeldung fehlgeschlagen: " + e.message); }
     }
-    function logout() { token = ""; me = null; localStorage.removeItem("gh_token"); refresh(); }
+    function logout() { if (auth) auth.signOut(); }
 
     async function toggleVote(key) {
-      if (!me) return;
-      const mine = votes.filter(v => v.user === me.toLowerCase());
-      const existing = mine.find(v => v.game === key);
-      const url = existing ? `https://api.github.com/repos/${VOTE_REPO}/issues/comments/${existing.id}` : API;
-      if (!existing) {
-        if (key.split("/")[0] === me.toLowerCase()) return alert("Für das eigene Spiel darfst du nicht abstimmen.");
+      if (!me || !fbUser) return;
+      const mine = votes.filter(v => v.user === me).map(v => v.game);
+      const has = mine.includes(key);
+      if (!has) {
+        if (key.split("/")[0] === me) return alert("Für das eigene Spiel darfst du nicht abstimmen.");
         if (mine.length >= MAX_VOTES) return alert(`Du hast bereits ${MAX_VOTES} Stimmen vergeben. Nimm erst eine zurück.`);
       }
-      const r = await fetch(url, existing
-        ? { method: "DELETE", headers: headers() }
-        : { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ body: `vote:${key}` }) });
-      if (!r.ok) alert("Aktion fehlgeschlagen. Hat das Token die Berechtigung „public_repo“?");
-      await refresh();
+      const games = has ? mine.filter(g => g !== key) : [...mine, key];
+      try { await db.collection("votes").doc(fbUser.uid).set({ user: me, games }); }
+      catch (e) { alert("Speichern fehlgeschlagen: " + e.message); }
     }
 
     function renderVotes() {
       const bar = document.getElementById("auth-bar");
-      const mineCount = me ? votes.filter(v => v.user === me.toLowerCase()).length : 0;
+      const mineCount = me ? votes.filter(v => v.user === me).length : 0;
       bar.innerHTML = me
         ? `Angemeldet als <b>${esc(me)}</b> · Stimmen: ${mineCount}/${MAX_VOTES} <button id="logout">Abmelden</button>`
-        : `Zum Abstimmen mit GitHub anmelden: <input id="tok" type="password" placeholder="Personal Access Token (public_repo)" size="30"> <button id="login">Anmelden</button>
-           <a href="https://github.com/settings/tokens/new?scopes=public_repo&description=GameLab%20Voting" target="_blank" rel="noopener">Token erstellen</a>`;
-      const lb = document.getElementById("login");
-      if (lb) lb.onclick = async () => {
-        try { await login(document.getElementById("tok").value.trim()); await refresh(); }
-        catch (e) { alert(e.message); }
-      };
+        : `Zum Abstimmen anmelden: <button id="login">Mit GitHub anmelden</button>`;
+      const lb = document.getElementById("login"); if (lb) lb.onclick = login;
       const ob = document.getElementById("logout"); if (ob) ob.onclick = logout;
       document.querySelectorAll(".vote-btn").forEach(btn => {
         const key = btn.dataset.key, count = votes.filter(v => v.game === key).length;
-        const mine = me && votes.some(v => v.user === me.toLowerCase() && v.game === key);
-        const own = me && key.split("/")[0] === me.toLowerCase();
+        const mine = me && votes.some(v => v.user === me && v.game === key);
+        const own = me && key.split("/")[0] === me;
         btn.textContent = `${mine ? "★ Gewählt" : "☆ Abstimmen"} · ${count}`;
         btn.disabled = !me || own || (!mine && mineCount >= MAX_VOTES);
         btn.title = !me ? "Bitte zuerst anmelden" : own ? "Eigenes Spiel" : "";
         btn.onclick = () => toggleVote(key);
       });
     }
-    async function refresh() {
-      try { await fetchVotes(); } catch (e) {}
+    function refresh() { computeVotes(); renderVotes(); }
+
+    function initVoting() {
       renderVotes();
+      if (!configured) return;
+      firebase.initializeApp(FIREBASE_CONFIG);
+      auth = firebase.auth(); db = firebase.firestore();
+      db.collection("votes").onSnapshot(
+        snap => { ballots = snap.docs.map(d => ({ uid: d.id, ...d.data() })); refresh(); },
+        () => {}
+      );
+      auth.onAuthStateChanged(async u => {
+        fbUser = u; me = null; refresh();
+        if (!u) return;
+        try { // GitHub-Login über die numerische GitHub-ID ermitteln
+          const id = u.providerData.find(p => p.providerId === "github.com").uid;
+          const r = await fetch(`https://api.github.com/user/${id}`);
+          me = r.ok ? (await r.json()).login.toLowerCase() : null;
+        } catch (e) {}
+        refresh();
+      });
     }
 
     (async () => {
@@ -234,8 +238,7 @@
           else img.remove();
         });
       });
-      if (token) { try { await login(token); } catch (e) { logout(); } }
-      refresh();
+      initVoting();
     })();
   </script>
 </body>
